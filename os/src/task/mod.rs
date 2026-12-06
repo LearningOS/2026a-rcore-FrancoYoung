@@ -133,6 +133,20 @@ impl TaskManager {
         inner.tasks[cur].change_program_brk(size)
     }
 
+    /// Map virtual memory for the current `Running` task
+    pub fn current_mmap(&self, start: usize, len: usize, prot: usize) -> isize {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        inner.tasks[cur].mmap(start, len, prot)
+    }
+
+    /// Unmap virtual memory for the current `Running` task
+    pub fn current_munmap(&self, start:usize, len: usize) -> isize {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        inner.tasks[cur].munmap(start, len)
+    }
+
     /// Switch current `Running` task to the task we have found,
     /// or there is no `Ready` task and we can exit with all applications completed
     fn run_next_task(&self) {
@@ -201,4 +215,33 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 /// Change the current 'Running' task's program break
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
+}
+
+/// Map virtual memory for the current `Running` task
+pub fn current_task_mmap(start: usize, len: usize, prot: usize) -> isize {
+    TASK_MANAGER.current_mmap(start, len, prot)
+}
+
+/// Unmap virtual memory for the current `Running` task
+pub fn current_task_munmap(start: usize, len: usize) -> isize {
+    TASK_MANAGER.current_munmap(start, len)
+}
+
+/// Count one syscall for the current task.
+pub fn count_current_syscall(id: usize) {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let current = inner.current_task;
+    if let Some(count) = inner.tasks[current].syscall_times.get_mut(id) {
+        *count += 1;
+    }
+}
+
+/// Read a syscall count for the current task.
+pub fn get_current_syscall_count(id: usize) -> isize {
+    let inner = TASK_MANAGER.inner.exclusive_access();
+    let current = inner.current_task;
+    match inner.tasks[current].syscall_times.get(id) {
+        Some(&count) => count as isize,
+        None => -1,
+    }
 }

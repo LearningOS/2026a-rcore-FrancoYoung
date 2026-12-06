@@ -262,7 +262,112 @@ impl MemorySet {
             false
         }
     }
+
+    /// Map user virtual memory `[start, start + len)` with `prot`
+    pub fn mmap(&mut self, start: usize, len: usize, prot: usize) -> isize {
+        if prot& !0x7 != 0 || prot & 0x7 ==0 {
+            return -1;
+        }
+        let start_va = VirtAddr::from(start);
+        if usize::from(start_va) != start || !start_va.aligned() {
+            return -1;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(last) = start.checked_add(len - 1) else {
+            return -1;
+        };
+        if start >= (1usize << 38) || last >= (1usize << 38) {
+            return -1;
+        };
+        let start_vpn = start_va.floor();
+        let end_vpn = VirtPageNum(VirtAddr::from(last).floor().0+1);
+
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            if let Some(pte) = self.page_table.translate(vpn) {
+                if pte.is_valid() {
+                    return -1;
+                }
+            }
+        }
+
+        let map_perm = MapPermission::from_bits(((prot as u8) << 1) | MapPermission::U.bits).unwrap();
+        let mut map_area = MapArea::new(
+            start_va,
+            VirtAddr::from(end_vpn),
+            MapType::Framed,
+            map_perm,
+        );
+        if !map_area.try_map(&mut self.page_table) {
+            return -1;
+        }
+        self.areas.push(map_area);
+        0
+    }
+    /// Unmap user virtual memory `[start, start + len)`
+    pub fn munmap(&mut self, start: usize, len: usize) -> isize {
+        let start_va = VirtAddr::from(start);
+        if usize::from(start_va) != start || !start_va.aligned() {
+            return -1;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(last) = start.checked_add(len - 1) else {
+            return -1;
+        };
+        let start_vpn = start_va.floor();
+        let end_vpn = VirtPageNum(VirtAddr::from(last).floor().0 + 1);
+
+        // 先检查每一页是否都已映射且属于用户态
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            match self.page_table.translate(vpn) {
+                Some(pte) if pte.is_valid() && pte.flags().contains(PTEFlags::U) => {}
+                _ => return -1,
+            }
+        }
+
+        // 解除映射并更新/裁剪/拆分对应的MapArea
+        let mut new_areas = Vec::new();
+        for mut area in core::mem::take(&mut self.areas) {
+            let a_l = area.vpn_range.get_start();
+            let a_r = area.vpn_range.get_end();
+            if a_l == a_r || a_r <= start_vpn || end_vpn <= a_l {
+                new_areas.push(area);
+            } else if start_vpn <= a_l && a_r <= end_vpn {
+                area.unmap(&mut self.page_table);
+            } else if a_l < start_vpn && a_r <= end_vpn {
+                area.shrink_to(&mut self.page_table, start_vpn);
+                new_areas.push(area);
+            } else if start_vpn <= a_l && end_vpn < a_r {
+                for vpn in VPNRange::new(a_l, end_vpn) {
+                    area.unmap_one(&mut self.page_table, vpn);
+                }
+                area.vpn_range = VPNRange::new(end_vpn, a_r);
+                new_areas.push(area);
+            } else {
+                for vpn in VPNRange::new(start_vpn, end_vpn) {
+                    area.unmap_one(&mut self.page_table, vpn);
+                }
+                let right_frames = area.data_frames.split_off(&end_vpn);
+                let right_area = MapArea {
+                    vpn_range: VPNRange::new(end_vpn, a_r),
+                    data_frames: right_frames,
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                };
+                area.vpn_range = VPNRange::new(a_l, start_vpn);
+                new_areas.push(area);
+                new_areas.push(right_area);
+            }
+        }
+        self.areas = new_areas;
+        0
+    }
 }
+
+
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {
     vpn_range: VPNRange,
@@ -313,6 +418,38 @@ impl MapArea {
         for vpn in self.vpn_range {
             self.map_one(page_table, vpn);
         }
+    }
+    pub fn try_map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> bool {
+        let pte_flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
+        match self.map_type {
+            MapType::Identical => {
+                let ppn = PhysPageNum(vpn.0);
+                page_table.try_map(vpn, ppn, pte_flags)
+            }
+            MapType::Framed => {
+                let Some(frame) = frame_alloc() else {
+                    return false;
+                };
+                let ppn = frame.ppn;
+                if !page_table.try_map(vpn, ppn, pte_flags) {
+                    return false;
+                }
+                self.data_frames.insert(vpn, frame);
+                true
+            }
+        }
+    }
+
+    pub fn try_map(&mut self, page_table: &mut PageTable) -> bool {
+        for vpn in self.vpn_range {
+            if !self.try_map_one(page_table, vpn) {
+                for &mapped_vpn in self.data_frames.keys() {
+                    page_table.unmap(mapped_vpn);
+                }
+                return false;
+            }
+        }
+        true
     }
     #[allow(unused)]
     pub fn unmap(&mut self, page_table: &mut PageTable) {
